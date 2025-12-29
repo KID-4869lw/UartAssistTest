@@ -48,16 +48,15 @@ namespace WindowsFormsApp2
 
         // 用于高效限制 RichTextBox 行数：维护当前行计数（只在 UI 线程访问）
         private int _currentLineCount = 0;
-
+        
         // --- 新增字段（放到类字段区域，与其他 private 字段并列） ---
+        //private CancellationTokenSource _sendCts;
+        //private Task _sendTask;
+        // 新增字段（类字段区）
         private CancellationTokenSource _sendCts;
-        private Task _sendTask;
+        private Task _sendLoopTask;
         private readonly SemaphoreSlim _sendSemaphore = new SemaphoreSlim(1, 1);
 
-        // 快照循环发送参数
-        private string _cycleSendText;
-        private bool _cycleUseHex;
-        private int _cycleIntervalMs = 1000;
 
         private readonly object _serialWriteLock = new object();
         public Form1()
@@ -459,137 +458,172 @@ namespace WindowsFormsApp2
                 // 忽略或记录错误
             }
 
-            //send_data = textBoxSend.Text.ToString();
-
-
-
-            //if (checkBoxTime.Checked)
-            //{
-            //    HandleCycleSend();
-            //}
-            //else
-            //{
-            //    // 单次发送：在线程池执行并序列化写入
-            //    bool useHex = radioBtnHEX_Send.Checked;
-            //    string captured = sendText;
-            //    Task.Run(async () =>
-            //    {
-            //        await _sendSemaphore.WaitAsync().ConfigureAwait(false);
-            //        try
-            //        {
-            //            if (useHex)
-            //            {
-            //                var bytes = HexStringToBytes(captured);
-            //                if (bytes == null || bytes.Length == 0) return;
-            //                lock (serialPort) { serialPort.Write(bytes, 0, bytes.Length); }
-            //            }
-            //            else
-            //            {
-            //                var bytes = Encoding.ASCII.GetBytes(captured);
-            //                lock (serialPort) { serialPort.Write(bytes, 0, bytes.Length); }
-            //            }
-            //        }
-            //        catch
-            //        {
-            //            // 忽略或记录错误
-            //        }
-            //        finally
-            //        {
-            //            _sendSemaphore.Release();
-            //        }
-            //    });
-            //}
         }
 
-        // 替换：HandleCycleSend（保持调用不变）
-        private void HandleCycleSend()
-        {
-            if (!isSending)
-                StartCycleSend();
-            else
-                StopCycleSend();
-        }
+
 
         // 替换：StartCycleSend
+        //private void StartCycleSend()
+        //{
+        //    try
+        //    {
+        //        // 读取并快照一次发送配置（避免每次跨线程访问 UI）
+        //        if (!int.TryParse(textBoxTime.Text, out int interval) || interval <= 0)
+        //            interval = 1000;
+        //        sendTimer.Interval = interval;
+
+        //        isSending = true;
+        //        btnSend.Text = "停止发送";
+        //        btnSend.BackColor = Color.FromArgb(255, 100, 100);
+        //        btnSend.ForeColor = Color.White;
+
+        //        checkBoxTime.Enabled = false;
+        //        textBoxTime.Enabled = false;
+        //        textBoxSend.Enabled = false;
+        //        // 启动 UI Timer，Tick 仅触发后台发送
+        //        sendTimer.Start();
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        MessageBox.Show($"启动循环发送失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        //    }
+        //}
         private void StartCycleSend()
         {
-            try
-            {
-                // 读取并快照一次发送配置（避免每次跨线程访问 UI）
-                if (!int.TryParse(textBoxTime.Text, out int interval) || interval <= 0)
-                    interval = 1000;
-                sendTimer.Interval = interval;
+            if (_sendLoopTask != null)
+                return; // 已在运行
 
-                isSending = true;
-                btnSend.Text = "停止发送";
-                btnSend.BackColor = Color.FromArgb(255, 100, 100);
-                btnSend.ForeColor = Color.White;
-
-                checkBoxTime.Enabled = false;
-                textBoxTime.Enabled = false;
-                textBoxSend.Enabled = false;
-                // 启动 UI Timer，Tick 仅触发后台发送
-                sendTimer.Start();
-            }
-            catch (Exception ex)
+            if (send_data == null || send_data.Length == 0)
             {
-                MessageBox.Show($"启动循环发送失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("发送数据为空", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
+
+            if (!int.TryParse(textBoxTime.Text, out int interval) || interval <= 0)
+                interval = 1000;
+
+            _sendCts = new CancellationTokenSource();
+            var ct = _sendCts.Token;
+
+            // 快照包（如果希望每次读取最新内容，可把快照逻辑移入循环）
+            var packet = send_data;
+
+            _sendLoopTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!ct.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            // 等待互斥，支持取消
+                            await _sendSemaphore.WaitAsync(ct).ConfigureAwait(false);
+                            try
+                            {
+                                lock (_serialWriteLock)
+                                {
+                                    if (serialPort != null && serialPort.IsOpen && packet != null && packet.Length > 0)
+                                        serialPort.Write(packet, 0, packet.Length); // 一次写出完整包
+                                }
+                            }
+                            finally
+                            {
+                                _sendSemaphore.Release();
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                        catch
+                        {
+                            // 单次写失败：可以记录或在 UI 上提示，但继续循环
+                        }
+
+                        try
+                        {
+                            await Task.Delay(interval, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    // 任务退出时在 UI 线程恢复按钮状态
+                    if (this.IsHandleCreated)
+                    {
+                        this.BeginInvoke(new Action(() =>
+                        {
+                            isSending = false;
+                            btnSend.Text = "发送";
+                            btnSend.BackColor = Color.FromArgb(240, 240, 240);
+                            btnSend.ForeColor = Color.Black;
+                            checkBoxTime.Enabled = true;
+                            textBoxTime.Enabled = true;
+                            textBoxSend.Enabled = true;
+
+                            _sendLoopTask = null;
+                            _sendCts?.Dispose();
+                            _sendCts = null;
+                        }));
+                    }
+                }
+            }, ct);
+
+            // UI 更新
+            isSending = true;
+            btnSend.Text = "停止发送";
+            btnSend.BackColor = Color.FromArgb(255, 100, 100);
+            btnSend.ForeColor = Color.White;
+            checkBoxTime.Enabled = false;
+            textBoxTime.Enabled = false;
+            textBoxSend.Enabled = false;
         }
-
         // 替换：StopCycleSend
+        //private void StopCycleSend()
+        //{
+        //    try
+        //    {
+        //        isSending = false;
+        //        btnSend.Text = "发送";
+        //        btnSend.BackColor = Color.FromArgb(240, 240, 240);
+        //        btnSend.ForeColor = Color.Black;
+
+        //        checkBoxTime.Enabled = true;
+        //        textBoxTime.Enabled = true;
+        //        textBoxSend.Enabled = true;
+        //        sendTimer.Stop();
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        MessageBox.Show($"停止循环发送失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        //    }
+        //}
         private void StopCycleSend()
         {
             try
             {
-                isSending = false;
-                btnSend.Text = "发送";
-                btnSend.BackColor = Color.FromArgb(240, 240, 240);
-                btnSend.ForeColor = Color.Black;
-
-                checkBoxTime.Enabled = true;
-                textBoxTime.Enabled = true;
-                textBoxSend.Enabled = true;
-                sendTimer.Stop();
+                _sendCts?.Cancel();
+                _sendLoopTask?.Wait(500);
             }
-            catch (Exception ex)
+            catch { }
+            finally
             {
-                MessageBox.Show($"停止循环发送失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _sendLoopTask = null;
+                _sendCts?.Dispose();
+                _sendCts = null;
             }
-        }
 
-        private void SendDataOnce(string sendText, bool isCycleSend = false)
-        {
-            // 立即返回，实际发送在后台执行，避免 UI 卡顿
-            bool useHex = radioBtnHEX_Send.Checked;
-            var captured = sendText;
-            Task.Run(async () =>
-            {
-                await _sendSemaphore.WaitAsync().ConfigureAwait(false);
-                try
-                {
-                    if (useHex)
-                    {
-                        var bytes = HexStringToBytes(captured);
-                        if (bytes == null || bytes.Length == 0) return;
-                        lock (serialPort) { serialPort.Write(bytes, 0, bytes.Length); }
-                    }
-                    else
-                    {
-                        var bytes = Encoding.ASCII.GetBytes(captured);
-                        lock (serialPort) { serialPort.Write(bytes, 0, bytes.Length); }
-                    }
-                }
-                catch
-                {
-                    if (isCycleSend && this.IsHandleCreated)
-                        this.BeginInvoke(new Action(() => StopCycleSend()));
-                }
-                finally
-                {
-                    _sendSemaphore.Release();
-                }
-            });
+            isSending = false;
+            btnSend.Text = "发送";
+            btnSend.BackColor = Color.FromArgb(240, 240, 240);
+            btnSend.ForeColor = Color.Black;
+            checkBoxTime.Enabled = true;
+            textBoxTime.Enabled = true;
+            textBoxSend.Enabled = true;
         }
 
         private byte[] HexStringToBytes(string hexString)
@@ -639,30 +673,6 @@ namespace WindowsFormsApp2
             }
         }
 
-        private string ByteArrayToHexString(byte[] bytes)
-        {
-            if (bytes == null || bytes.Length == 0)
-                return string.Empty;
-
-            StringBuilder hex = new StringBuilder(bytes.Length * 3);
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                hex.Append(bytes[i].ToString("X2"));
-                if (i < bytes.Length - 1)
-                    hex.Append(" ");
-            }
-            return hex.ToString();
-        }
-
-        //private void textBoxTime_TextChanged(object sender, EventArgs e)
-        //{
-        //    if (!int.TryParse(textBoxTime.Text, out int interval) || interval <= 0)
-        //    {
-        //        MessageBox.Show("请输入有效的循环周期（大于0的整数）", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        //        return;
-        //    }
-        //    sendTimer.Interval = interval;
-        //}
 
         private string BytesToHexString(byte[] bytes)
         {
